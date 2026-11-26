@@ -1765,6 +1765,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            let budget = crate::host::effective_vram_budget(budget);
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
@@ -2105,12 +2106,19 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
+            let budget = crate::host::effective_vram_budget(budget);
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        _ => (
+            crate::host::vram_idle_ms(memory.map(|mut m| {
+                m[0] = crate::host::effective_vram_budget(m[0]);
+                m
+            })),
+            u64::MAX,
+        ),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.

@@ -138,6 +138,24 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Clamps adapter VRAM budget to `VICTORY_VRAM_CAP_MB` (when > 0) so
+/// 24 GB GPUs on 32 GB RAM hosts do not back 20+ GB of placed D3D12 heaps in
+/// OS commit and spill to the pagefile.
+fn vram_cap_for(budget: u64, cap_mb: Option<u64>) -> u64 {
+    match cap_mb.filter(|&mb| mb > 0) {
+        Some(mb) if budget > 0 => budget.min(mb << 20),
+        _ => budget,
+    }
+}
+
+pub(crate) fn effective_vram_budget(budget: u64) -> u64 {
+    static CAP_MB: OnceLock<Option<u64>> = OnceLock::new();
+    let cap_mb = *CAP_MB.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_CAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    vram_cap_for(budget, cap_mb)
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -1021,6 +1039,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vram_cap_clamps_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::vram_cap_for(23_000 * MIB, None), 23_000 * MIB);
+        assert_eq!(super::vram_cap_for(23_000 * MIB, Some(0)), 23_000 * MIB);
+        assert_eq!(super::vram_cap_for(23_000 * MIB, Some(12_288)), 12_288 * MIB);
+        assert_eq!(super::vram_cap_for(8_000 * MIB, Some(12_288)), 8_000 * MIB);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]

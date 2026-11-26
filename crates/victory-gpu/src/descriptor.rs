@@ -449,7 +449,7 @@ pub(crate) fn sync_heaps() {
             }
         }
         // The marks' runs are short: more of them a job.
-        let sync_chunk = if port { SYNC_PAGES.max(parts.len() / 48) } else { SYNC_PAGES };
+        let sync_chunk = if port { SYNC_PAGES.max(parts.len().div_ceil(8)) } else { SYNC_PAGES };
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
@@ -638,6 +638,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::port_descriptors::line(frames);
+    crate::draw::in_place_indirect_line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(

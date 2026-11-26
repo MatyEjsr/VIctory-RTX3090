@@ -397,20 +397,25 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(SYNC_AT_A_TIME), &|n| {
-            for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
-                }
+        let mut of_tables = 0u64;
+        let mut before_mirror: Vec<u32> = Vec::new();
+        for index in before {
+            if host.copied_tabled(index, frame) {
+                of_tables += 1;
+            } else {
+                before_mirror.push(index);
+            }
+        }
+        let began_before = std::time::Instant::now();
+        crate::land::each_view(true, before_mirror.len().div_ceil(SYNC_AT_A_TIME), &|n| {
+            for &index in before_mirror.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+                host.mirror(index, start + u64::from(index) * step, false);
             }
         });
-        let of_tables = of_tables.into_inner();
+        spent[2] += since(began_before);
         tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+        mirrored += before_mirror.len() as u64;
+        kinds[4] += before_mirror.len() as u64;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         // Ranges of the heap to look at, and whether a range is one the

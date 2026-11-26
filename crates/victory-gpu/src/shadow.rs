@@ -1546,18 +1546,26 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    struct Left {
+        remaining: std::sync::atomic::AtomicUsize,
+        done: Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+    let left = Arc::new(Left {
+        remaining: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        done: Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
         for job in jobs {
             let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *left.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    left.wake.notify_all();
                 }
             }));
         }
@@ -1573,10 +1581,12 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| left.remaining.load(Ordering::Acquire) == 0);
+    if left.remaining.load(Ordering::Acquire) > 0 {
+        let mut done = left.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = left.wake.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1590,6 +1600,13 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);

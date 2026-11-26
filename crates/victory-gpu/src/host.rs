@@ -8705,7 +8705,7 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
-        if self.due.len() < 2 || !wide_textures() {
+        if self.due.len() < 4 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
         }

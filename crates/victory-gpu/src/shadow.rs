@@ -1511,8 +1511,10 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
+                    priority.keep();
                     let job = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
@@ -2002,7 +2004,21 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
+///
+/// With AVX2, 64 bytes are compared at a time and the runs read off the
+/// bits ([`changed_runs_avx2`]): the walk byte by byte inside a run was most
+/// of a 64 KiB page whose floats changed all over.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_bytes(now, was)
+}
+
+/// [`changed_runs`] without AVX2, as it was.
+fn changed_runs_bytes(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2026,6 +2042,73 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// [`changed_runs`], 64 bytes at a time: a bit per byte that differs, runs
+/// read off the bits and joined where one goes on into the next 64 bytes.
+/// Equal stretches are passed 256 bytes at a time.
+///
+/// # Safety
+/// AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len().min(was.len());
+    let (a, b) = (now.as_ptr(), was.as_ptr());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((at, m)) if *at + *m == from => *m += len,
+        _ => runs.push((from, len)),
+    };
+    let mut i = 0;
+    while i + 64 <= n {
+        // Equal 256 bytes, skipped whole (a page looked at under a flight's
+        // writes hardly ever differs at all).
+        while i + 256 <= n {
+            // SAFETY: inside both (`i + 256 <= n`).
+            let same = unsafe {
+                let mut any = _mm256_setzero_si256();
+                for k in 0..8 {
+                    let x = _mm256_loadu_si256(a.add(i + 32 * k).cast());
+                    let y = _mm256_loadu_si256(b.add(i + 32 * k).cast());
+                    any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+                }
+                _mm256_testz_si256(any, any) != 0
+            };
+            if !same {
+                break;
+            }
+            i += 256;
+        }
+        if i + 64 > n {
+            break;
+        }
+        // SAFETY: inside both (`i + 64 <= n`).
+        let differ = unsafe {
+            let lo = _mm256_cmpeq_epi8(_mm256_loadu_si256(a.add(i).cast()), _mm256_loadu_si256(b.add(i).cast()));
+            let hi = _mm256_cmpeq_epi8(_mm256_loadu_si256(a.add(i + 32).cast()), _mm256_loadu_si256(b.add(i + 32).cast()));
+            !(u64::from(_mm256_movemask_epi8(lo) as u32) | (u64::from(_mm256_movemask_epi8(hi) as u32) << 32))
+        };
+        let mut bits = differ;
+        while bits != 0 {
+            let first = bits.trailing_zeros();
+            let count = (bits >> first).trailing_ones();
+            push(i + first as usize, count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            bits &= u64::MAX << (first + count);
+        }
+        i += 64;
+    }
+    while i < n {
+        if now[i] != was[i] {
+            push(i, 1);
+        }
+        i += 1;
     }
     runs
 }

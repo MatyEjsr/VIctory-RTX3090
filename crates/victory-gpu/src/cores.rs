@@ -93,13 +93,10 @@ fn ask(what: &str, from: u32) {
 }
 
 /// Whether the threads the submitting thread waits for run at its priority
-/// (`VICTORY_HELPER_PRIORITY`, on unless `0`; `VICTORY_AB` can flip it while
-/// the title runs): above normal, ahead of the title's threads and of the
-/// threads that translate lists. They are the threads that spread its work
-/// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
-/// records and the one that passes over the heap's views beside the lists.
+/// (`VICTORY_HELPER_PRIORITY=1`; off by default on 8-core no-SMT systems where
+/// raising worker priority can starve title recording threads).
 fn helpers_raised() -> bool {
-    crate::toggled!("VICTORY_HELPER_PRIORITY")
+    std::env::var_os("VICTORY_HELPER_PRIORITY").is_some_and(|v| v == "1")
 }
 
 /// A helper's priority ([`helpers_raised`]). [`Self::keep`] is called before

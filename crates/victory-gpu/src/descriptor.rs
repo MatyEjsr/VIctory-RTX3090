@@ -425,6 +425,9 @@ pub(crate) fn sync_heaps() {
         // fallback of renderer port #2 looks at whole.
         let mut parts: Vec<(usize, usize, bool)> = Vec::new();
         let port = crate::port_descriptors::adopted(start);
+        // With `VICTORY_PORT_DESCRIPTORS_APART`: the fallback's pages cut into
+        // pieces, and pages, for the count of pages looked at.
+        let mut recount: Option<(u64, u64)> = None;
         if port {
             // Renderer port #2: the slots the title's patched stores and our
             // calls marked, in place of the changed pages; and a few of the
@@ -441,8 +444,20 @@ pub(crate) fn sync_heaps() {
                 spent[0] += since(began);
                 crate::port_descriptors::asked(&taken);
             }
-            for page in crate::port_descriptors::to_check(frame) {
-                parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
+            if crate::port_descriptors::apart() {
+                let pages: Vec<(usize, usize)> = crate::port_descriptors::to_check(frame)
+                    .into_iter()
+                    .map(|page| (page.max(start as usize), (page + crate::watch::PAGE).min(end as usize)))
+                    .collect();
+                let mut runs: Vec<(usize, usize)> = parts.iter().map(|&(from, to, _)| (from, to)).collect();
+                runs.sort_unstable();
+                let pieces = crate::port_descriptors::outside(&runs, &pages);
+                recount = Some((pieces.len() as u64, pages.len() as u64));
+                parts.extend(pieces.into_iter().map(|(from, to)| (from, to, true)));
+            } else {
+                for page in crate::port_descriptors::to_check(frame) {
+                    parts.push((page.max(start as usize), (page + crate::watch::PAGE).min(end as usize), true));
+                }
             }
         } else {
             let began = std::time::Instant::now();
@@ -571,6 +586,9 @@ pub(crate) fn sync_heaps() {
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
+        }
+        if let Some((pieces, whole)) = recount {
+            pages = pages.saturating_sub(pieces) + whole;
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
@@ -736,15 +754,15 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
+/// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(id, first, n);
     }
 }
 

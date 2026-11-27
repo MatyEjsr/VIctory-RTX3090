@@ -306,6 +306,44 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
     }
 }
 
+/// Whether the fallback's pages leave out the slots the marks told of in the
+/// same round (`VICTORY_PORT_DESCRIPTORS_APART=1`; off: the pages are looked
+/// at whole, as before). Read once.
+pub(crate) fn apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_APART").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The byte ranges of `pages` without those of `runs` (sorted, apart from
+/// one another): empty ones left out.
+pub(crate) fn outside(runs: &[(usize, usize)], pages: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(pages.len());
+    for &(from, to) in pages {
+        let mut at = from;
+        let first = runs.partition_point(|&(_, end)| end <= from);
+        for &(run_from, run_to) in &runs[first..] {
+            if run_from >= to {
+                break;
+            }
+            if run_from > at {
+                out.push((at, run_from));
+            }
+            at = at.max(run_to);
+        }
+        if at < to {
+            out.push((at, to));
+        }
+    }
+    let kept: usize = out.iter().map(|&(a, b)| b - a).sum();
+    let whole: usize = pages.iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+    APART[0].fetch_add(whole.saturating_sub(kept) as u64, Relaxed);
+    APART[1].fetch_add(out.len() as u64, Relaxed);
+    out
+}
+
+/// Since the last line, with [`apart`]: bytes left out, pieces the pages were cut into.
+static APART: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The pages to look at whole now (whole: all those asked of, at every
 /// sync; else once a frame, none after).
 pub(crate) fn to_check(frame: u64) -> Vec<usize> {
@@ -570,6 +608,14 @@ pub(crate) fn line(frames: f64) {
         MISSED_ALL.load(Relaxed),
         if writers.is_empty() { "none".into() } else { writers }
     );
+    if apart() {
+        let [left_out, pieces] = [0, 1].map(|i| APART[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "renderer port 2's fallback pages without the slots told in the same round (VICTORY_PORT_DESCRIPTORS_APART=1) per frame: {:.0} slots left out, the pages in {:.1} pieces",
+            left_out / 32.0,
+            pieces
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1246,15 +1246,23 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
-        // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
-            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
-            .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
+    // Read before any lock is taken, as in `XMemMapPhysicalPages`.
+    let wanted: Vec<(usize, usize)> = (0..n)
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+        .collect();
+    // Every page is looked up before anything is unmapped, as in
+    // `XMemMapPhysicalPages`: a call with a page the title does not own
+    // fails and leaves every address showing what it showed.
+    {
+        let table = page_table();
+        if let Some(&(_, page)) = wanted.iter().find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page)) {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+            return 0;
         }
+    }
+    if side_by_side() > 1 && n > 1 && wanted.iter().all(|w| w.0 % PAGE == 0) {
+        return scatter(&wanted).into();
     }
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -2397,8 +2405,18 @@ mod tests {
             assert_eq!(XMemMapPhysicalPagesScatter([at(2), at(4), at(6)].as_ptr(), 3, [pages[8]; 3].as_ptr()), 1);
             assert_eq!((first(2).read(), first(4).read(), first(6).read()), (77, 77, 77));
         }
-        // A page the title does not own.
-        assert_eq!(XMemMapPhysicalPagesScatter([at(0), at(1)].as_ptr(), 2, [pages[0], 1].as_ptr()), 0);
+        // A page the title does not own: the call fails and every address
+        // still shows what it showed, whole calls and one page alike.
+        // SAFETY: mapped read-write, before the calls and after.
+        unsafe {
+            first(1).write(66);
+            assert_eq!(XMemMapPhysicalPagesScatter([at(0), at(1)].as_ptr(), 2, [pages[0], 1].as_ptr()), 0);
+            assert_eq!(XMemMapPhysicalPagesScatter([at(0), at(1)].as_ptr(), 2, [1, pages[0]].as_ptr()), 0);
+            assert_eq!(XMemMapPhysicalPagesScatter([at(1)].as_ptr(), 1, [1usize].as_ptr()), 0);
+            let mapped: Vec<bool> = [at(0), at(1)].iter().map(|&a| physical().slice_at(a as usize).is_some()).collect();
+            assert_eq!(mapped, [true, true], "still mapped");
+            assert_eq!((first(0).read(), first(1).read()), (77, 66));
+        }
         // All gone, also parts of a larger view.
         assert_eq!(XMemMapPhysicalPages(at(0), 4, std::ptr::null()), at(0));
         // SAFETY: placeholders of ours, nothing mapped in them.
